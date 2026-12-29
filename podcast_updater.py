@@ -25,16 +25,24 @@ def save_json(filepath, data):
     with open(filepath, 'w', encoding='utf-8') as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
+# yt-dlp runs apart from this script: its own interpreter if YTDLP_PYTHON is set, no config file
+# from the current folder, and without the GitHub token in its environment.
+def ytdlp_cmd():
+    return [os.environ.get('YTDLP_PYTHON') or sys.executable, '-I', '-m', 'yt_dlp', '--ignore-config']
+
+def ytdlp_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith(('GITHUB_', 'GIT_'))}
+
 def get_client_args():
-    global_cookies = '/home/builder/shorts/secrets/youtube_cookies.txt'
-    if os.path.exists(global_cookies):
-        return ['--cookies', global_cookies]
+    cookies = os.environ.get('YTDLP_COOKIES_FILE', '')
+    if cookies and os.path.exists(cookies):
+        return ['--cookies', cookies]
     return ['--extractor-args', 'youtube:player_client=android']
 
 def get_playlist_videos(playlist_url):
     logging.info(f"Fetching playlist info from: {playlist_url}")
-    cmd = [sys.executable, '-m', 'yt_dlp'] + get_client_args() + ['--flat-playlist', '--dump-json', playlist_url]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    cmd = ytdlp_cmd() + get_client_args() + ['--flat-playlist', '--dump-json', '--', playlist_url]
+    result = subprocess.run(cmd, capture_output=True, text=True, env=ytdlp_env())
     if result.returncode != 0:
         logging.error(f"yt-dlp error: {result.stderr}")
         return []
@@ -47,25 +55,26 @@ def get_playlist_videos(playlist_url):
 
 def get_video_details(video_url):
     logging.info(f"Fetching details for {video_url}")
-    cmd = [sys.executable, '-m', 'yt_dlp'] + get_client_args() + ['--dump-json', video_url]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    cmd = ytdlp_cmd() + get_client_args() + ['--dump-json', '--', video_url]
+    result = subprocess.run(cmd, capture_output=True, text=True, env=ytdlp_env())
     if result.returncode != 0:
         logging.error(f"Error fetching details: {result.stderr}")
+        # Scheduled or private: not public yet, so not a failure. The next run looks again.
+        if any(w in result.stderr for w in ('Video unavailable', 'Private video', 'Premieres in')):
+            return False
         return None
     return json.loads(result.stdout)
 
 def download_audio(video_url, output_filename):
     logging.info(f"Downloading audio for {video_url}...")
-    cmd = [
-        sys.executable, '-m', 'yt_dlp',
-    ] + get_client_args() + [
-        '--ffmpeg-location', '/home/builder/shorts/bin',
+    ffmpeg = os.environ.get('FFMPEG_LOCATION', '')
+    cmd = ytdlp_cmd() + get_client_args() + (['--ffmpeg-location', ffmpeg] if ffmpeg else []) + [
         '-x', '--audio-format', 'mp3',
         '--audio-quality', '4',
         '-o', output_filename,
-        video_url
+        '--', video_url
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, env=ytdlp_env())
     if result.returncode != 0:
         logging.error(f"Error downloading {video_url}: {result.stderr}")
         return False
@@ -175,10 +184,16 @@ def main():
     if not github_token or not github_repo:
         logging.warning("GITHUB_TOKEN or GITHUB_REPOSITORY not set. Audio upload to releases will be skipped.")
     
+    if not config['youtube_playlist_url'].startswith('https://www.youtube.com/'):
+        sys.exit('youtube_playlist_url is not a YouTube address')
     videos = get_playlist_videos(config['youtube_playlist_url'])
+    if not videos:
+        logging.error('The playlist could not be read.')
+        sys.exit(4 if os.environ.get('PODCAST_STRICT') else 0)
     videos.reverse() # Process oldest to newest (assuming newest-first playlist)
     new_episodes_found = False
     episodes_added = 0
+    failed = 0
     MAX_BATCH_SIZE = 2
     
     for video in videos:
@@ -192,12 +207,15 @@ def main():
         logging.info(f"New video found: {video.get('title', vid)}")
         details = get_video_details(f"https://www.youtube.com/watch?v={vid}")
         if not details:
+            failed += details is None
             continue
             
         mp3_filename = f"{vid}.mp3"
         success = download_audio(details['webpage_url'], mp3_filename)
         
-        if success:
+        if not success:
+            failed += 1
+        else:
             file_size = os.path.getsize(mp3_filename)
             audio_url = ""
             
@@ -226,12 +244,17 @@ def main():
                 # Cleanup mp3 locally after upload
                 os.remove(mp3_filename)
             else:
+                failed += 1
                 logging.error("Failed to get audio URL from GitHub releases. Not saving to episodes.json.")
         
     if new_episodes_found or not os.path.exists('rss.xml'):
         generate_rss(config, episodes, 'rss.xml')
     else:
         logging.info("No new episodes to process.")
+    # New videos that could not be added are a failure, not "nothing new" (26/11-28/12/2026 went unnoticed).
+    if failed and not episodes_added:
+        logging.error(f"{failed} new video(s) found, none could be added.")
+        sys.exit(3 if os.environ.get('PODCAST_STRICT') else 0)
 
 if __name__ == '__main__':
     main()
